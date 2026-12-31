@@ -4,7 +4,9 @@
 import ftplib
 import io
 from pathlib import Path
+import random
 import socket
+import statistics
 import subprocess
 import sys
 import tempfile
@@ -103,6 +105,16 @@ class Transfers(unittest.TestCase):
         self.assertEqual(target.read_bytes(), b"01234abc")
         self.assertEqual(self.download("data.bin", rest=5), b"abc")
 
+    def test_resume_across_buffer_wraps(self):
+        target = self.root / "large.bin"
+        prefix = b"keep this prefix"
+        payload = random.Random(17).randbytes(3 * 1024 * 1024 + 51)
+        target.write_bytes(prefix + bytes(len(payload) + 4096))
+        self.ftp.storbinary("STOR large.bin", io.BytesIO(payload),
+                            blocksize=32749, rest=len(prefix))
+        self.assertEqual(target.read_bytes(), prefix + payload)
+        self.assertEqual(self.download("large.bin", rest=len(prefix)), payload)
+
     def test_append_creates_and_preserves_contents(self):
         target = self.root / "append.bin"
         self.ftp.storbinary("APPE append.bin", io.BytesIO(b"first"))
@@ -162,6 +174,38 @@ class Transfers(unittest.TestCase):
                 self.assertEqual(target.read_bytes(), b"keep")
 
 
-if __name__ == "__main__":
+def compare_uploads(serial, pipeline):
+    """Alternate both binaries on the same host. Timings are informational."""
+    payload = random.Random(42).randbytes(64 * 1024 * 1024)
+    samples = {"serial": [], "pipeline": []}
+    pairs = [("serial", serial), ("pipeline", pipeline)]
+    with tempfile.TemporaryDirectory(prefix="ftpsrv-compare-") as folder:
+        target = Path(folder) / "upload.bin"
+        for trial in range(6):
+            for label, binary in (pairs if trial % 2 == 0 else reversed(pairs)):
+                Transfers.binary = str(Path(binary).resolve())
+                try:
+                    Transfers.setUpClass()
+                    with Transfers.connect() as ftp:
+                        ftp.cwd(folder)
+                        source = io.BytesIO(payload)
+                        start = time.perf_counter()
+                        ftp.storbinary("STOR upload.bin", source, blocksize=262144)
+                        elapsed = time.perf_counter() - start
+                        if target.read_bytes() != payload:
+                            raise ValueError(f"{label} upload content mismatch")
+                        target.unlink()
+                        if trial:  # Exclude the first pair as warm-up.
+                            samples[label].append(len(payload) / elapsed / 1e6)
+                finally:
+                    Transfers.doClassCleanups()
+    for label, rates in samples.items():
+        print(f"Linux loopback {label} median {statistics.median(rates):.1f} MB/s "
+              f"over {len(rates)} verified uploads, samples {[round(r, 1) for r in rates]}")
+
+
+if __name__ == "__main__" and sys.argv[1:2] == ["--compare"]:
+    compare_uploads(*sys.argv[2:])
+elif __name__ == "__main__":
     Transfers.binary = str(Path(sys.argv.pop(1)).resolve())
     unittest.main(verbosity=2)

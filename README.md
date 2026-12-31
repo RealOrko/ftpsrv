@@ -3,6 +3,12 @@ This is a simple FTP server that can be executed on a Playstation 4 or
 Playstation 5 that has been jailbroken and is running an ELF loader.
 The FTP server accepts connection on port 2121.
 
+## PS5 upload performance
+This fork overlaps binary uploads with ordered file writes on PS5. It
+reuses the transfer buffer and logs receive time, file write time and time
+spent waiting for a free buffer slot. See [binary uploads](UPLOADS.md) for
+the counters, test coverage and how to build the serial comparison version.
+
 ## Features
 Client software that has been tested include gFTP, Filezilla, curl, and Thunar.
 The payload supports a couple of custom SITE commands specifically for the

@@ -33,6 +33,10 @@ CFLAGS := $(CFLAGS) -Wall -Werror -DVERSION_TAG=\"$(VERSION_TAG)\" -I. -O3 -DNDE
 SOURCE := srv.c cmd.c cmd-proc.c notify.c io.c self.c sha256.c
 SOURCE += main-prospero.c cmd-prospero.c self-prospero.c
 SOURCE += io-freebsd.c
+ifneq ($(STOR_PIPELINE),0)
+CFLAGS += -DFTP_PIPELINED_STOR
+SOURCE += upload.c
+endif
 HEADERS := $(wildcard *.h)
 
 .PHONY: all clean test

@@ -48,6 +48,9 @@ along with this program; see the file COPYING. If not, see
 #include "log.h"
 #include "notify.h"
 #include "self.h"
+#ifdef FTP_PIPELINED_STOR
+#include "upload.h"
+#endif
 
 #ifdef ECANCELED
 #define FTP_BG_OP_CANCELLED_ERR ECANCELED
@@ -6142,6 +6145,18 @@ ftp_store(ftp_env_t *env, const char *arg, int append) {
       close(fd);
       goto out;
     }
+#ifdef FTP_PIPELINED_STOR
+  } else if(!append) {
+    enum upload_result result = upload_store(env->data_fd, fd, env->xfer_buf,
+                                             env->xfer_buf_size, &off);
+    if(result != UPLOAD_OK) {
+      err = result == UPLOAD_WRITE_ERROR ? ftp_perror(env) :
+                                           ftp_data_xfer_error_reply(env);
+      ftp_data_close(env);
+      close(fd);
+      goto out;
+    }
+#endif
   } else {
     while((len = ftp_data_read(env, env->xfer_buf, env->xfer_buf_size)) > 0) {
       if(io_nwrite(fd, env->xfer_buf, (size_t)len)) {
