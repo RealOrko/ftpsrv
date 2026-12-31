@@ -12,6 +12,14 @@ Small transfers and failed writer startup use the same block assembly inline.
 Writes can lag a slow sender by up to one partially filled block even when
 the writer is idle.
 
+The pipelined build also tunes the receive buffer before the data connection
+is established. If the OS rejects 4 MiB with ENOBUFS or EINVAL, it tries
+2 MiB, then 1 MiB and so on, stopping before the next request would reach
+or undershoot the current buffer. The first successful size is kept. This
+also applies to the accepted passive socket. A successful request that the
+OS silently clamps needs no retry. Control and send buffers keep their
+original policy. The serial comparison build disables this fallback too.
+
 The server joins the writer before truncating the destination at the final
 offset, closing it and sending the completion reply. A receive error drains
 the prefix already received, then fails the transfer. A write error interrupts

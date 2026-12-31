@@ -90,8 +90,9 @@ Run local regression checks (requires Python 3) with
 port and use temporary directories for all file transfers.
 
 Socket buffers are requested before connection establishment and verified with
-`getsockopt`. If the OS rejects a buffer size request, the server logs the error
-and uses the current buffer if it is valid. Define `FTP_DEBUG_SOCKET_BUFFERS`
+`getsockopt`. If the OS rejects an oversized data receive buffer, the pipelined
+build halves the request while it exceeds the current size. The server logs
+rejections and can keep a usable default. Define `FTP_DEBUG_SOCKET_BUFFERS`
 when compiling to log requested and actual buffer sizes; actual values are
 reported as returned by the OS (Linux includes accounting overhead).
 

@@ -20,7 +20,9 @@ jobs:
           .build/test-upload
       - name: Run control, socket, and FTP transfer tests with the PS5 upload path
         run: make -f Makefile.linux check
+      - name: Run the same tests with serial uploads and original buffer policy
+        run: |
+          make -B -f Makefile.linux STOR_PIPELINE=0 ELF=.build/serial.elf check
       - name: Compare verified uploads on Linux loopback
         run: |
-          make -f Makefile.linux STOR_PIPELINE=0 ELF=.build/serial.elf all
           python3 test/test-transfers.py --compare .build/serial.elf ./ftpsrv-posix.elf
