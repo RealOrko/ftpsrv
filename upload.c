@@ -29,8 +29,17 @@ struct upload {
   bool done;
   int write_error;
   off_t end;
-  uint64_t recv_us, full_us, write_us;
+  struct upload_stats stats;
+  uint64_t started;
+  struct upload *next;
 };
+
+/* Protect only the list and counters. The observer never takes a queue
+ * lock, retains a pointer to a live transfer, or does I/O under this lock. */
+static pthread_mutex_t stats_lock = PTHREAD_MUTEX_INITIALIZER;
+static struct upload *active;
+static struct upload_stats last;
+static uint64_t next_id;
 
 static uint64_t
 now_us(void) {
@@ -41,10 +50,93 @@ now_us(void) {
   return (uint64_t)ts.tv_sec * 1000000 + ts.tv_nsec / 1000;
 }
 
-static uint64_t
-elapsed_us(uint64_t start) {
-  uint64_t end = now_us();
-  return start && end > start ? end - start : 0;
+static void
+timer_begin(struct upload_timer *timer) {
+  pthread_mutex_lock(&stats_lock);
+  timer->since_us = now_us();
+  pthread_mutex_unlock(&stats_lock);
+}
+
+/* Called under stats_lock. Apply to a copy to include the current wait
+ * without changing the counters when an observer polls repeatedly. */
+static void
+timer_end(struct upload_timer *timer, uint64_t now) {
+  if(timer->since_us && now > timer->since_us) {
+    uint64_t elapsed = now - timer->since_us;
+    timer->total_us += elapsed;
+    if(elapsed > timer->longest_us) {
+      timer->longest_us = elapsed;
+    }
+  }
+  timer->since_us = 0;
+}
+
+static void
+end_wait(struct upload_timer *timer) {
+  pthread_mutex_lock(&stats_lock);
+  timer_end(timer, now_us());
+  pthread_mutex_unlock(&stats_lock);
+}
+
+static void
+register_upload(struct upload *u) {
+  socklen_t len = sizeof(u->stats.rcvbuf);
+  if(getsockopt(u->sock, SOL_SOCKET, SO_RCVBUF, &u->stats.rcvbuf, &len) ||
+     len != sizeof(u->stats.rcvbuf)) {
+    u->stats.rcvbuf = -1;
+  }
+  pthread_mutex_lock(&stats_lock);
+  u->started = now_us();
+  u->stats.id = ++next_id;
+  u->stats.offset = (uint64_t)u->end;
+  u->next = active;
+  active = u;
+  pthread_mutex_unlock(&stats_lock);
+}
+
+static void
+copy_stats(struct upload_stats *out, const struct upload *u, uint64_t now) {
+  *out = u->stats;
+  out->wall_us = u->started && now > u->started ? now - u->started : 0;
+  timer_end(&out->recv, now);
+  timer_end(&out->write, now);
+  timer_end(&out->full, now);
+  timer_end(&out->empty, now);
+}
+
+size_t
+upload_snapshot(struct upload_stats *out, size_t capacity) {
+  size_t count = 0;
+  pthread_mutex_lock(&stats_lock);
+  uint64_t now = now_us();
+  for(struct upload *u = active; u; u = u->next) {
+    if(count < capacity) {
+      copy_stats(&out[count], u, now);
+    }
+    count++;
+  }
+  if(!count && capacity) {
+    out[0] = last;
+  }
+  pthread_mutex_unlock(&stats_lock);
+  return count;
+}
+
+static void
+unregister_upload(struct upload *u, int recv_error) {
+  pthread_mutex_lock(&stats_lock);
+  struct upload **link = &active;
+  while(*link && *link != u) {
+    link = &(*link)->next;
+  }
+  if(*link) {
+    *link = u->next;
+  }
+  u->stats.recv_error = recv_error;
+  u->stats.write_error = u->write_error;
+  copy_stats(&last, u, now_us());
+  u->stats.wall_us = last.wall_us;
+  pthread_mutex_unlock(&stats_lock);
 }
 
 /* Coalesce short TCP reads. An interrupted transfer can still have a final
@@ -53,22 +145,28 @@ static size_t
 receive_block(struct upload *u, size_t slot, int *error) {
   char *dst = u->buf + slot * u->block;
   size_t used = 0;
-  uint64_t start = now_us();
   while(used < u->block) {
+    timer_begin(&u->stats.recv);
     ssize_t n = recv(u->sock, dst + used, u->block - used, 0);
+    int err = n < 0 ? errno : 0;
+    pthread_mutex_lock(&stats_lock);
+    timer_end(&u->stats.recv, now_us());
+    if(n > 0) {
+      u->stats.received += (size_t)n;
+    }
+    pthread_mutex_unlock(&stats_lock);
     if(n == 0) {
       break;
     }
     if(n < 0) {
-      if(errno == EINTR) {
+      if(err == EINTR) {
         continue;
       }
-      *error = errno;
+      *error = err;
       break;
     }
     used += (size_t)n;
   }
-  u->recv_us += elapsed_us(start);
   return used;
 }
 
@@ -78,12 +176,15 @@ write_block(struct upload *u, size_t slot, size_t n) {
   if(__builtin_add_overflow(u->end, (off_t)n, &next)) {
     return EFBIG;
   }
-  uint64_t start = now_us();
+  timer_begin(&u->stats.write);
   int error = io_nwrite(u->file, u->buf + slot * u->block, n) ? errno : 0;
-  u->write_us += elapsed_us(start);
+  pthread_mutex_lock(&stats_lock);
+  timer_end(&u->stats.write, now_us());
   if(!error) {
+    u->stats.written += n;
     u->end = next;
   }
+  pthread_mutex_unlock(&stats_lock);
   return error;
 }
 
@@ -94,7 +195,9 @@ write_queue(void *arg) {
   pthread_mutex_lock(&u->lock);
   for(;;) {
     while(!u->occupied && !u->done) {
+      timer_begin(&u->stats.empty);
       pthread_cond_wait(&u->changed, &u->lock);
+      end_wait(&u->stats.empty);
     }
     if(!u->occupied) {
       pthread_mutex_unlock(&u->lock);
@@ -114,7 +217,11 @@ write_queue(void *arg) {
       return NULL;
     }
     head = (head + 1) % SLOTS;
-    if(u->occupied-- == SLOTS) {
+    u->occupied--;
+    pthread_mutex_lock(&stats_lock);
+    u->stats.depth = u->occupied;
+    pthread_mutex_unlock(&stats_lock);
+    if(u->occupied == SLOTS - 1) {
       pthread_cond_signal(&u->changed);
     }
   }
@@ -147,15 +254,23 @@ publish_block(struct upload *u, size_t slot, size_t n) {
     return false;
   }
   u->lengths[slot] = n;
-  if(u->occupied++ == 0) {
+  u->occupied++;
+  pthread_mutex_lock(&stats_lock);
+  u->stats.parallel = 1;
+  u->stats.depth = u->occupied;
+  if(u->stats.depth > u->stats.peak) {
+    u->stats.peak = u->stats.depth;
+  }
+  pthread_mutex_unlock(&stats_lock);
+  if(u->occupied == 1) {
     pthread_cond_signal(&u->changed);
   }
   if(n == u->block && u->occupied == SLOTS) {
-    uint64_t start = now_us();
+    timer_begin(&u->stats.full);
     while(u->occupied == SLOTS && !u->write_error) {
       pthread_cond_wait(&u->changed, &u->lock);
     }
-    u->full_us += elapsed_us(start);
+    end_wait(&u->stats.full);
   }
   bool ready = !u->write_error;
   pthread_mutex_unlock(&u->lock);
@@ -172,7 +287,7 @@ upload_store(int sock, int file, void *buffer, size_t size, off_t *end) {
     .sock = sock, .file = file, .buf = buffer, .end = *end,
     .block = size >= SLOTS ? size / SLOTS : size
   };
-  uint64_t start = now_us();
+  register_upload(&u);
   int recv_error = 0;
   size_t tail = 0;
   size_t n = receive_block(&u, tail, &recv_error);
@@ -206,19 +321,15 @@ upload_store(int sock, int file, void *buffer, size_t size, off_t *end) {
     pthread_mutex_destroy(&u.lock);
   }
 
-  uint64_t bytes = (uint64_t)(u.end - *end);
+  unregister_upload(&u, recv_error);
+  uint64_t bytes = u.stats.written;
   if(bytes >= size || u.write_error || recv_error) {
-    int rcvbuf = -1;
-    socklen_t len = sizeof(rcvbuf);
-    uint64_t wall_us = elapsed_us(start);
-    if(getsockopt(sock, SOL_SOCKET, SO_RCVBUF, &rcvbuf, &len) || len != sizeof(rcvbuf)) {
-      rcvbuf = -1;
-    }
     FTP_LOG_PRINTF("STOR bytes=%" PRIu64 " parallel=%d rcvbuf=%d wall_us=%" PRIu64
                    " recv_us=%" PRIu64 " full_us=%" PRIu64 " write_us=%" PRIu64
                    " write_error=%d recv_error=%d\n",
-                   bytes, (int)parallel, rcvbuf, wall_us, u.recv_us, u.full_us,
-                   u.write_us, u.write_error, recv_error);
+                   bytes, (int)parallel, u.stats.rcvbuf, u.stats.wall_us,
+                   u.stats.recv.total_us, u.stats.full.total_us,
+                   u.stats.write.total_us, u.write_error, recv_error);
   }
   if(u.write_error || recv_error) {
     errno = u.write_error ? u.write_error : recv_error;

@@ -3,6 +3,7 @@
 
 import ftplib
 import io
+import os
 from pathlib import Path
 import random
 import socket
@@ -114,6 +115,76 @@ class Transfers(unittest.TestCase):
                             blocksize=32749, rest=len(prefix))
         self.assertEqual(target.read_bytes(), prefix + payload)
         self.assertEqual(self.download("large.bin", rest=len(prefix)), payload)
+
+    def test_live_storstat(self):
+        features = self.ftp.sendcmd("FEAT").splitlines()
+        if os.environ.get("STOR_PIPELINE") == "0":
+            self.assertNotIn(" SITE STORSTAT", features)
+            with self.assertRaisesRegex(ftplib.error_perm, "^502"):
+                self.ftp.sendcmd("SITE STORSTAT")
+            return
+        self.assertIn(" SITE STORSTAT", features)
+        with self.assertRaisesRegex(ftplib.error_perm, "^501"):
+            self.ftp.sendcmd("SITE STORSTAT unexpected")
+
+        def observe(count, received):
+            deadline = time.monotonic() + 3
+            while time.monotonic() < deadline:
+                reply = monitor.sendcmd("SITE STORSTAT")
+                self.assertNotIn("private.bin", reply)
+                rows = reply.splitlines()
+                self.assertTrue(rows[0].startswith("211-STORSTAT v1 "))
+                self.assertEqual(rows[-1], "211 End")
+                if f"active={count} " in rows[0] and len(rows) >= 4:
+                    stats = dict(item.split("=") for row in rows[1:3] for item in row.split())
+                    if int(stats["received"]) == received:
+                        return stats
+                time.sleep(0.01)
+            self.fail(reply)
+
+        prefix = b"keep me"
+        payload = random.Random(91).randbytes(2 * 131072 + 91)
+        target = self.root / "private.bin"
+        target.write_bytes(prefix)
+        with self.connect() as monitor, self.connect() as other:
+            self.ftp.voidcmd("TYPE I")
+            with self.ftp.transfercmd("STOR private.bin", rest=len(prefix)) as data:
+                data.sendall(payload[:91])
+                first = observe(1, 91)
+                self.assertEqual(first["state"], "active")
+                self.assertEqual(int(first["offset"]), len(prefix))
+                self.assertEqual(first["written"], "0")
+                self.assertGreater(int(first["rcvbuf"]), 0)
+                data.sendall(payload[91:])
+                live = observe(1, len(payload))
+                deadline = time.monotonic() + 3
+                while int(live["written"]) < 2 * 131072 or not int(live["empty_us"]):
+                    self.assertLess(time.monotonic(), deadline)
+                    time.sleep(0.01)
+                    live = observe(1, len(payload))
+                self.assertEqual(live["parallel"], "1")
+                self.assertGreater(int(live["recv_Bps"]), 0)
+                self.assertGreater(int(live["write_Bps"]), 0)
+                time.sleep(0.03)
+                paused = observe(1, len(payload))
+                for key in ("recv_us", "empty_us", "wall_us"):
+                    self.assertGreater(int(paused[key]), int(live[key]))
+                self.assertEqual(paused["write_us"], live["write_us"])
+                self.assertEqual(paused["full_us"], "0")
+                other.cwd(str(self.root))
+                other.voidcmd("TYPE I")
+                with other.transfercmd("STOR second.bin") as second:
+                    second.sendall(b"side")
+                    self.assertNotEqual(observe(2, 4)["id"], first["id"])
+                other.voidresp()
+                self.assertEqual(observe(1, len(payload))["id"], first["id"])
+            self.ftp.voidresp()
+            final = observe(0, len(payload))
+            self.assertEqual(final["state"], "last")
+            self.assertEqual(final["id"], first["id"])
+            self.assertEqual(int(final["written"]), len(payload))
+            self.assertEqual(final, observe(0, len(payload)))
+        self.assertEqual(target.read_bytes(), prefix + payload)
 
     def test_append_creates_and_preserves_contents(self):
         target = self.root / "append.bin"

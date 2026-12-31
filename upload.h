@@ -2,7 +2,24 @@
 #pragma once
 
 #include <stddef.h>
+#include <stdint.h>
 #include <sys/types.h>
+
+struct upload_timer {
+  uint64_t total_us, since_us, longest_us;
+};
+
+/* Per binary STOR, excluding bytes before REST. No paths or socket handles. */
+struct upload_stats {
+  uint64_t id, offset, wall_us, received, written;
+  struct upload_timer recv, write, full, empty;
+  unsigned depth, peak, parallel;
+  int rcvbuf, recv_error, write_error;
+};
+
+/* Copies up to capacity active uploads, newest first. Returns the total
+ * active count. When idle, out[0] holds the last data loop (id 0 if none). */
+size_t upload_snapshot(struct upload_stats *out, size_t capacity);
 
 enum upload_result {
   UPLOAD_OK,

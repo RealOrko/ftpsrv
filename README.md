@@ -6,8 +6,10 @@ The FTP server accepts connection on port 2121.
 ## PS5 upload performance
 This fork overlaps binary uploads with ordered file writes on PS5. It
 reuses the transfer buffer and logs receive time, file write time and time
-spent waiting for a free buffer slot. See [binary uploads](UPLOADS.md) for
-the counters, test coverage and how to build the serial comparison version.
+spent waiting for a free buffer slot. Send `SITE STORSTAT` from a second
+FTP connection for live measurements, including stalls still in progress.
+See [binary uploads](UPLOADS.md) for the counters, test coverage and how
+to build the serial comparison version.
 
 ## Features
 Client software that has been tested include gFTP, Filezilla, curl, and Thunar.

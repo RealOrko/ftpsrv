@@ -72,6 +72,23 @@ io_nwrite(int fd, const void *buf, size_t n) {
     errno = ENOSPC;
     return -1;
   }
+  if(mode == STALL_WRITER && !written) {
+    /* The writer is inside io_nwrite. Observe both open timers before
+     * allowing this write to finish. alarm() bounds a failed wait. */
+    struct upload_stats before, after;
+    do {
+      usleep(1000);
+      assert(upload_snapshot(&before, 1) == 1);
+    } while(!before.full.total_us);
+    assert(before.depth == 8 && before.peak == 8 && before.parallel);
+    assert(before.received == CAPACITY && before.written == 0);
+    usleep(5000);
+    assert(upload_snapshot(&after, 1) == 1);
+    assert(after.id == before.id);
+    assert(after.write.total_us > before.write.total_us);
+    assert(after.full.total_us > before.full.total_us);
+    assert(after.full.longest_us >= 5000);
+  }
   assert(n <= BLOCK && written + n <= TOTAL);
   memcpy(output + written, buf, n);
   written += n;
@@ -99,6 +116,13 @@ exercise(enum scenario scenario, size_t size) {
   }
   enum upload_result rc = upload_store(pair[1], -1, buffer, sizeof(buffer), &end);
   int error = errno;
+  struct upload_stats last;
+  assert(upload_snapshot(&last, 1) == 0 && last.id);
+  assert(last.offset == (uint64_t)start && last.received == size);
+  assert(last.written == written);
+  assert(last.write_error == (mode == DISK_FULL ? ENOSPC : 0));
+  assert(last.recv_error == (mode == RESET ? ECONNRESET : 0));
+  assert(last.parallel == (size >= BLOCK && mode != NO_THREAD));
   assert(attempts == (size >= BLOCK ? 1u : 0u));
   if(mode == DISK_FULL) {
     assert(rc == UPLOAD_WRITE_ERROR && error == ENOSPC);
@@ -119,6 +143,8 @@ exercise(enum scenario scenario, size_t size) {
 int
 main(void) {
   alarm(20);
+  struct upload_stats initial;
+  assert(upload_snapshot(&initial, 1) == 0 && initial.id == 0);
   uint32_t x = 123;
   for(size_t i = 0; i < TOTAL; i++) {
     x = x * 1664525u + 1013904223u;

@@ -27,7 +27,45 @@ the data socket, takes priority over the resulting receive status and fails
 the transfer. As with the original server, a clean TCP EOF alone cannot prove
 that the client sent the intended file. Check the final size and content.
 
-## Interpreting a transfer
+## Live receiver measurements
+
+Open a second FTP control connection to the same server and send
+`SITE STORSTAT`. The uploading connection is busy with STOR. A feature
+list containing `SITE STORSTAT` identifies a build with live reporting.
+Polling does not reset any counters or open a data connection.
+
+The `211-STORSTAT v1` reply gives the count of active binary uploads and
+the number shown. Each pair of indented lines describes one transfer, newest
+first, up to eight. With no active uploads the server returns the last data
+loop as `state=last`, or zero records if there has been none. The snapshot
+contains no filenames, addresses or content. Anyone with control access can
+see these counters. The values disappear on server restart.
+
+| Counter | Meaning |
+| --- | --- |
+| id, offset | Transfer ID within this server process and starting byte position |
+| received, written | Bytes returned by recv and bytes in completed writes since the start of this STOR |
+| recv_Bps, write_Bps | Average bytes per second since this STOR began, excluding the resume prefix |
+| depth, peak | Occupied blocks now and at high water, including the block being written |
+| recv_us, write_us | Cumulative time in socket reads and file writes, including operations still in flight |
+| full_us | Receiver time blocked because all eight slots were occupied |
+| empty_us | Writer time waiting for the next filled slot |
+| max_recv_us, max_write_us, max_full_us, max_empty_us | Longest individual operation or wait, including the one in progress |
+
+For current rates take two snapshots of the same ID a few seconds apart.
+Divide the change in received or written bytes by the change in wall_us
+for decimal MB/s. Divide the change in full_us by the change in wall_us
+to measure the fraction of the interval lost to a full queue.
+
+If the writer spends most of the interval waiting for data and full_us
+stays flat, the receiver is waiting for input. If the queue fills and
+full_us climbs alongside write_us, file writes are holding up the reader.
+These timers measure application calls and scheduling. They cannot isolate
+physical SSD flush time or individual network hops. A small partial block
+may remain in the reader until it fills or the client closes its stream.
+Use the FTP completion reply and content verification to judge success.
+
+## End-of-transfer log
 
 Transfers of at least one buffer and failed transfers emit one STOR summary.
 No paths or content are logged. The summary covers the data loop through
@@ -39,7 +77,7 @@ writer join. Final truncation, close and the FTP reply occur afterwards.
 | parallel | 1 when the worker ran, 0 for inline writes |
 | rcvbuf | SO_RCVBUF returned by the OS in bytes, or -1 if unavailable |
 | wall_us | Elapsed time in microseconds |
-| recv_us | Time gathering input blocks, including time waiting on the sender |
+| recv_us | Time in recv calls, including time waiting for input |
 | full_us | Time waiting for a slot because the entire ring was occupied |
 | write_us | Time spent in the file write loop, including short-write retries |
 | write_error, recv_error | Saved errno values, zero on success |

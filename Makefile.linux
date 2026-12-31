@@ -49,7 +49,7 @@ $(ELF): $(SOURCE) $(HEADERS) Makefile.linux
 check: $(ELF) .build/test-control .build/test-sockets
 	./.build/test-control
 	./.build/test-sockets
-	python3 test/test-transfers.py ./$(ELF)
+	STOR_PIPELINE=$(STOR_PIPELINE) python3 test/test-transfers.py ./$(ELF)
 
 clean:
 	rm -f $(ELF)
