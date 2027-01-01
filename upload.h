@@ -42,15 +42,12 @@ int upload_sample_rx(struct rx_report *report);
 
 /* Optional extension to an RX report. Sequence and interface counters
  * start at the first observation. Never disclose absolute TCP sequences. */
-enum { LINK_COUNTERS = 10 };
 struct net_sample {
   uint64_t net_us;
-  int tcp_error, if_error;
-  unsigned tcp_len;
+  int tcp_error, if_error, if_valid;
+  unsigned tcp_len, link_len;
   int64_t next_bytes, ooo, space;
   int64_t rx_bytes, tx_bytes, rx_packets, tx_packets, rx_errors, rx_drops;
-  unsigned link_len;
-  uint64_t link[LINK_COUNTERS];
 };
 
 int upload_sample_net(struct rx_report *report, struct net_sample *net,

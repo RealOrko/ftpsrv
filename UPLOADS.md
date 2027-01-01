@@ -76,7 +76,7 @@ Use the FTP completion reply and content verification to judge success.
 ## Compare TCP progress with interface traffic
 
 Use `SITE STORSTAT NET` on a second control connection from the uploader's
-IPv4 address. The `211-RXNET2` reply contains the RX fields below, plus
+IPv4 address. The `211-RXNET3` reply contains the RX fields below, plus
 two independent sets of counters. Samples use the observer thread and
 duplicate socket. The observer does no I/O under the upload locks.
 
@@ -88,13 +88,20 @@ duplicate socket. The observer does no I/O under the upload locks.
   bytes received and its TCP receive space estimate. The two space fields
   have different semantics. Sequence progress is modulo 2^32.
 * `if_error=0` indicates a link-layer statistics record for the interface
-  selected by the data socket's local IPv4 address. The PS5 calibration
-  build returns `link_len` and deltas `link_a` through `link_j` for the
-  ten SDK counters from ifi_ipackets through ifi_iqdrops, in SDK order.
-  Interpret them only after comparing against independent packet counts.
-  Linux provides named counters. `rx_bytes`, `tx_bytes`,
-  `rx_packets`, `tx_packets`, `rx_errors` and `rx_drops` include traffic
-  from other sockets. Discard intervals that cross a counter reset or wrap.
+  selected by the data socket's local IPv4 address. Require `if_valid=1`
+  before using `rx_bytes`, `tx_bytes`, `rx_packets` or `tx_packets`.
+  These counters include other sockets. Discard intervals that cross a
+  counter reset or wrap. On PS5, `rx_errors` and `rx_drops` are -1
+  (unverified). Linux uses native link statistics.
+* On the measured PS5, the SDK field labels did not describe the 176-byte
+  interface record. RXNET2 calibration compared the public AF_LINK
+  counter deltas to independent TCP traces. Across 127,467,440 bytes of
+  stream progress, positions D/F/I/J counted 88,469 ingress packets,
+  46,019 egress packets, 133,371,528 ingress bytes and 3,692,474 egress
+  bytes. Two distinct bursts of 160 and 96 out-of-order segments matched
+  the ingress counts and 1,514 bytes per segment. RXNET3 requires that
+  record size, an unchanged SDK layout and plausible totals after 1 MiB
+  of TCP progress. Check against an independent capture on new firmware.
 * Cumulative values start with the first successful NET sample for this
   upload. The response omits IP addresses, interface names and absolute
   TCP sequence numbers. A nonzero error disables just that source for

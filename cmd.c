@@ -6488,7 +6488,7 @@ ftp_report_rx(ftp_env_t *env, struct net_sample *net) {
     return ftp_active_printf(env, "450 Need one upload and an idle observer\r\n");
   }
   if(ftp_active_printf(env, "%s id=%" PRIu64 " samples=%zu rx_error=%d\r\n",
-                       net ? "211-RXNET2" : "211-RXQ2", report.id, report.count, report.error)) {
+                       net ? "211-RXNET3" : "211-RXQ2", report.id, report.count, report.error)) {
     return -1;
   }
   for(size_t i = 0; i < report.count; ++i) {
@@ -6505,28 +6505,15 @@ ftp_report_rx(ftp_env_t *env, struct net_sample *net) {
         return -1;
       }
       size_t left = sizeof(extra) - len;
-#ifdef __linux__
       int added = snprintf(extra + len, left,
+                           " link_len=%u if_valid=%d"
                            " rx_bytes=%" PRId64 " tx_bytes=%" PRId64
                            " rx_packets=%" PRId64 " tx_packets=%" PRId64
                            " rx_errors=%" PRId64 " rx_drops=%" PRId64,
+                           n->link_len, n->if_valid,
                            n->rx_bytes, n->tx_bytes, n->rx_packets, n->tx_packets,
-                           n->rx_errors, n->rx_drops);
-#else
-      int added = snprintf(extra + len, left, " link_len=%u", n->link_len);
-      if(added < 0 || (size_t)added >= left) {
-        return -1;
-      }
-      for(size_t j = 0; j < LINK_COUNTERS; ++j) {
-        len += added;
-        left -= added;
-        added = snprintf(extra + len, left, " link_%c=%" PRIu64,
-                         (int)('a' + j), n->link[j]);
-        if(added < 0 || (size_t)added >= left) {
-          return -1;
-        }
-      }
-#endif
+                           n->if_valid ? n->rx_errors : (int64_t)-1,
+                           n->if_valid ? n->rx_drops : (int64_t)-1);
       if(added < 0 || (size_t)added >= left) {
         return -1;
       }

@@ -21,6 +21,7 @@
 #include <unistd.h>
 
 #include "io.h"
+#include "link-stats.h"
 #include "log.h"
 #include "upload.h"
 
@@ -225,46 +226,40 @@ sample_interface(int fd, struct net_state *state, struct net_sample *n) {
       continue;
     }
     const struct if_data *d = p->ifa_data;
-    if(d->ifi_datalen < offsetof(struct if_data, ifi_iqdrops) + sizeof(d->ifi_iqdrops)) {
+    /* Pin the SDK fields used in calibration. Their names describe
+     * stock FreeBSD, not the PS5 record returned by getifaddrs. */
+    _Static_assert(offsetof(struct if_data, ifi_oerrors) == 48 &&
+                   offsetof(struct if_data, ifi_ibytes) == 64 &&
+                   offsetof(struct if_data, ifi_omcasts) == 88 &&
+                   offsetof(struct if_data, ifi_iqdrops) == 96,
+                   "Recalibrate the PS5 link counter layout");
+    n->link_len = d->ifi_datalen;
+    if(n->link_len != 176) {
       error = EPROTO;
       break;
     }
-    /* The SDK's labels did not match the device. Compare deltas only
-     * for the public counter fields ending at ifi_iqdrops. */
-    cur.link_len = d->ifi_datalen;
-    cur.link[0] = d->ifi_ipackets;
-    cur.link[1] = d->ifi_ierrors;
-    cur.link[2] = d->ifi_opackets;
-    cur.link[3] = d->ifi_oerrors;
-    cur.link[4] = d->ifi_collisions;
-    cur.link[5] = d->ifi_ibytes;
-    cur.link[6] = d->ifi_obytes;
-    cur.link[7] = d->ifi_imcasts;
-    cur.link[8] = d->ifi_omcasts;
-    cur.link[9] = d->ifi_iqdrops;
+    error = ps5_link_counters(&cur, n->link_len, d->ifi_oerrors, d->ifi_ibytes,
+                              d->ifi_omcasts, d->ifi_iqdrops);
+    if(error) {
+      break;
+    }
 #endif
     if(!state->have_if) {
       state->base = cur;
       state->have_if = true;
     }
-#ifdef __linux__
     n->rx_bytes = cur.rx_bytes - state->base.rx_bytes;
     n->tx_bytes = cur.tx_bytes - state->base.tx_bytes;
     n->rx_packets = cur.rx_packets - state->base.rx_packets;
     n->tx_packets = cur.tx_packets - state->base.tx_packets;
+#ifdef __linux__
     n->rx_errors = cur.rx_errors - state->base.rx_errors;
     n->rx_drops = cur.rx_drops - state->base.rx_drops;
-#else
-    n->link_len = cur.link_len;
-    if(cur.link_len != state->base.link_len) {
-      error = EPROTO;
-      break;
-    }
-    for(size_t j = 0; j < LINK_COUNTERS; ++j) {
-      n->link[j] = cur.link[j] - state->base.link[j];
-    }
-#endif
+    n->if_valid = 1;
     error = 0;
+#else
+    error = ps5_link_check(n, state->tcp_error);
+#endif
     break;
   }
   freeifaddrs(list);

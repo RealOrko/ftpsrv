@@ -9,6 +9,7 @@
 #include <unistd.h>
 
 #include "io.h"
+#include "link-stats.h"
 #include "upload.h"
 
 enum { BLOCK = 1024, CAPACITY = 8 * BLOCK, TOTAL = 5 * CAPACITY + 37 };
@@ -173,8 +174,30 @@ exercise(enum scenario scenario, size_t size) {
   assert(close(pair[1]) == 0);
 }
 
+static void
+exercise_link_stats(void) {
+  struct net_sample s = {0};
+  assert(ps5_link_counters(&s, 152, 0, 0, 0, 0) == EPROTO);
+  assert(!ps5_link_counters(&s, 176, 88469, 46019, 133371528, 3692474));
+  assert(s.rx_packets == 88469 && s.tx_packets == 46019);
+  assert(s.rx_bytes == 133371528 && s.tx_bytes == 3692474);
+  assert(!ps5_link_check(&s, 0) && !s.if_valid);
+  s.next_bytes = 127467440;
+  assert(!ps5_link_check(&s, EINVAL) && !s.if_valid);
+  assert(!ps5_link_check(&s, 0) && s.if_valid);
+  assert(s.rx_errors == -1 && s.rx_drops == -1);
+  s.rx_bytes = 41991;
+  assert(ps5_link_check(&s, 0) == EPROTO && !s.if_valid);
+  s.rx_bytes = 133371528;
+  s.tx_packets = 0;
+  assert(ps5_link_check(&s, 0) == EPROTO && !s.if_valid);
+  s.rx_packets = -1;
+  assert(ps5_link_check(&s, 0) == EPROTO && !s.if_valid);
+}
+
 int
 main(void) {
+  exercise_link_stats();
   alarm(20);
   struct upload_stats initial;
   assert(upload_snapshot(&initial, 1) == 0 && initial.id == 0);
