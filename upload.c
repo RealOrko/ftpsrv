@@ -229,23 +229,41 @@ sample_interface(int fd, struct net_state *state, struct net_sample *n) {
       error = EPROTO;
       break;
     }
-    cur.rx_bytes = d->ifi_ibytes;
-    cur.tx_bytes = d->ifi_obytes;
-    cur.rx_packets = d->ifi_ipackets;
-    cur.tx_packets = d->ifi_opackets;
-    cur.rx_errors = d->ifi_ierrors;
-    cur.rx_drops = d->ifi_iqdrops;
+    /* The SDK's labels did not match the device. Compare deltas only
+     * for the public counter fields ending at ifi_iqdrops. */
+    cur.link_len = d->ifi_datalen;
+    cur.link[0] = d->ifi_ipackets;
+    cur.link[1] = d->ifi_ierrors;
+    cur.link[2] = d->ifi_opackets;
+    cur.link[3] = d->ifi_oerrors;
+    cur.link[4] = d->ifi_collisions;
+    cur.link[5] = d->ifi_ibytes;
+    cur.link[6] = d->ifi_obytes;
+    cur.link[7] = d->ifi_imcasts;
+    cur.link[8] = d->ifi_omcasts;
+    cur.link[9] = d->ifi_iqdrops;
 #endif
     if(!state->have_if) {
       state->base = cur;
       state->have_if = true;
     }
+#ifdef __linux__
     n->rx_bytes = cur.rx_bytes - state->base.rx_bytes;
     n->tx_bytes = cur.tx_bytes - state->base.tx_bytes;
     n->rx_packets = cur.rx_packets - state->base.rx_packets;
     n->tx_packets = cur.tx_packets - state->base.tx_packets;
     n->rx_errors = cur.rx_errors - state->base.rx_errors;
     n->rx_drops = cur.rx_drops - state->base.rx_drops;
+#else
+    n->link_len = cur.link_len;
+    if(cur.link_len != state->base.link_len) {
+      error = EPROTO;
+      break;
+    }
+    for(size_t j = 0; j < LINK_COUNTERS; ++j) {
+      n->link[j] = cur.link[j] - state->base.link[j];
+    }
+#endif
     error = 0;
     break;
   }

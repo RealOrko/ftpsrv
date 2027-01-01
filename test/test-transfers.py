@@ -128,7 +128,7 @@ class Transfers(unittest.TestCase):
 
         def read_report():
             lines = monitor.sendcmd(command).splitlines()
-            self.assertRegex(lines[0], r"^211-RXNET1 id=\d+ samples=50 rx_error=0$")
+            self.assertRegex(lines[0], r"^211-RXNET2 id=\d+ samples=50 rx_error=0$")
             self.assertEqual(lines[-1], "211 End")
             self.assertEqual(len(lines), 52)
             samples = [dict(field.split("=") for field in row.split())

@@ -76,7 +76,7 @@ Use the FTP completion reply and content verification to judge success.
 ## Compare TCP progress with interface traffic
 
 Use `SITE STORSTAT NET` on a second control connection from the uploader's
-IPv4 address. The `211-RXNET1` reply contains the RX fields below, plus
+IPv4 address. The `211-RXNET2` reply contains the RX fields below, plus
 two independent sets of counters. Samples use the observer thread and
 duplicate socket. The observer does no I/O under the upload locks.
 
@@ -88,7 +88,11 @@ duplicate socket. The observer does no I/O under the upload locks.
   bytes received and its TCP receive space estimate. The two space fields
   have different semantics. Sequence progress is modulo 2^32.
 * `if_error=0` indicates a link-layer statistics record for the interface
-  selected by the data socket's local IPv4 address. `rx_bytes`, `tx_bytes`,
+  selected by the data socket's local IPv4 address. The PS5 calibration
+  build returns `link_len` and deltas `link_a` through `link_j` for the
+  ten SDK counters from ifi_ipackets through ifi_iqdrops, in SDK order.
+  Interpret them only after comparing against independent packet counts.
+  Linux provides named counters. `rx_bytes`, `tx_bytes`,
   `rx_packets`, `tx_packets`, `rx_errors` and `rx_drops` include traffic
   from other sockets. Discard intervals that cross a counter reset or wrap.
 * Cumulative values start with the first successful NET sample for this
