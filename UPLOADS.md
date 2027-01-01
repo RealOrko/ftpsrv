@@ -48,6 +48,8 @@ see these counters. The values disappear on server restart.
 | recv_Bps, write_Bps | Average bytes per second since this STOR began, excluding the resume prefix |
 | depth, peak | Occupied blocks now and at high water, including the block being written |
 | recv_us, write_us | Cumulative time in socket reads and file writes, including operations still in flight |
+| recv_calls | Completed recv calls, including EOF, interruptions and errors |
+| recv_lock_us, max_recv_lock_us | Total and longest time acquiring the statistics mutex after recv returned, counted at acquisition |
 | full_us | Receiver time blocked because all eight slots were occupied |
 | empty_us | Writer time waiting for the next filled slot |
 | max_recv_us, max_write_us, max_full_us, max_empty_us | Longest individual operation or wait, including the one in progress |
@@ -57,6 +59,12 @@ Divide the change in received or written bytes by the change in wall_us
 for decimal MB/s. Divide the change in full_us by the change in wall_us
 to measure the fraction of the interval lost to a full queue.
 
+The receive timer stops before the reader acquires the statistics mutex.
+Scheduling delays can still affect both timers. The write timer includes
+the writer's statistics lock acquisition. A live read can finish before its
+byte count and lock wait appear in a snapshot. Use the final summary from
+`SITE STORSTAT` for complete totals.
+
 If the writer spends most of the interval waiting for data and full_us
 stays flat, the receiver is waiting for input. If the queue fills and
 full_us climbs alongside write_us, file writes are holding up the reader.
@@ -64,6 +72,37 @@ These timers measure application calls and scheduling. They cannot isolate
 physical SSD flush time or individual network hops. A small partial block
 may remain in the reader until it fills or the client closes its stream.
 Use the FTP completion reply and content verification to judge success.
+
+## Observe unread bytes during a receive
+
+While one binary upload runs, issue `SITE STORSTAT RX` from a separate
+control connection. An idle server, multiple uploads at entry or a busy
+sampler returns 450. The command uses the observer's existing thread. It
+duplicates the data socket, takes up to 50 FIONREAD samples about 20 ms
+apart, closes the duplicate and then sends the report. It never reads
+payload bytes. The extra descriptor can briefly extend socket lifetime.
+There is no sampling until the command is requested.
+
+`211-RXQ2` reports the upload ID, sample count and `rx_error`. Unsupported
+queries and other sampling failures set a nonzero error and disable further
+sampling for this transfer. Discard that report. A transfer ending during
+observation can produce a short report. Match the ID to `SITE STORSTAT`.
+
+| Field | Meaning |
+| --- | --- |
+| wall_us | Query start relative to the start of this upload |
+| received, recv_calls | Progress immediately before the socket query |
+| unread | Bytes available to read from the data socket |
+| age_us | Age at query start of the same outstanding recv observed across the query, or zero if unconfirmed |
+| query_us | Elapsed time in the socket query |
+
+Compare successive rows with the same call count and increasing nonzero
+age. Repeated zero occupancy during a long wait means no readable bytes
+were seen at those instants. Sustained positive occupancy during that same
+wait warrants investigating how promptly the reader runs. A single positive
+sample can coincide with normal delivery. Check query durations and gaps
+in wall_us before interpreting a run. Sampling cannot distinguish every
+arrival between observations, isolate the network hop or measure SSD speed.
 
 ## End-of-transfer log
 

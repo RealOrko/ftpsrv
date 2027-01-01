@@ -12,11 +12,12 @@
 #include "upload.h"
 
 enum { BLOCK = 1024, CAPACITY = 8 * BLOCK, TOTAL = 5 * CAPACITY + 37 };
-enum scenario { NORMAL, STALL_WRITER, DISK_FULL, RESET, NO_THREAD };
+enum scenario { NORMAL, STALL_WRITER, DISK_FULL, RESET, NO_THREAD, RX_READY, RX_FAIL };
 static enum scenario mode;
 static unsigned char input[TOTAL], output[TOTAL];
 static size_t received, written, writes, attempts;
 static bool interrupted, next_read;
+static int data_fd;
 static pthread_mutex_t lock = PTHREAD_MUTEX_INITIALIZER;
 static pthread_cond_t changed = PTHREAD_COND_INITIALIZER;
 
@@ -36,6 +37,30 @@ __wrap_recv(int fd, void *buf, size_t n, int flags) {
     interrupted = true;
     errno = EINTR;
     return -1;
+  }
+  /* Hold a receive open with the whole stream already queued. The
+   * observer must see the bytes and leave every one for the upload. */
+  if(!received && mode == RX_READY) {
+    struct rx_report report;
+    assert(upload_sample_rx(&report) && report.id && !report.error);
+    assert(report.count == RX_SAMPLES);
+    for(size_t i = 0; i < report.count; i++) {
+      const struct rx_sample *s = &report.samples[i];
+      assert(!s->received && s->calls == 1 && s->unread == TOTAL);
+      if(i) {
+        assert(s->age_us > report.samples[i - 1].age_us);
+      }
+    }
+  }
+  if(mode == RX_FAIL) {
+    /* A bad observer descriptor must never turn into an empty reading
+     * or interfere with the real transfer. */
+    if(!received) {
+      struct rx_report report;
+      assert(upload_sample_rx(&report) && report.error == EBADF && !report.count);
+      assert(upload_sample_rx(&report) && report.error == EBADF && !report.count);
+    }
+    fd = data_fd;
   }
   pthread_mutex_lock(&lock);
   next_read = received >= BLOCK;
@@ -114,12 +139,20 @@ exercise(enum scenario scenario, size_t size) {
   if(mode != DISK_FULL) {
     assert(shutdown(pair[0], SHUT_WR) == 0);
   }
-  enum upload_result rc = upload_store(pair[1], -1, buffer, sizeof(buffer), &end);
+  data_fd = pair[1];
+  enum upload_result rc = upload_store(mode == RX_FAIL ? -1 : pair[1],
+                                       -1, buffer, sizeof(buffer), &end);
   int error = errno;
   struct upload_stats last;
   assert(upload_snapshot(&last, 1) == 0 && last.id);
   assert(last.offset == (uint64_t)start && last.received == size);
   assert(last.written == written);
+  assert(last.recv_calls >= 2);
+  assert(last.recv.total_us + last.recv_lock.total_us <= last.wall_us);
+  assert(last.recv_lock.longest_us <= last.recv_lock.total_us);
+  if(mode == RX_READY) {
+    assert(last.recv.longest_us >= 900000);
+  }
   assert(last.write_error == (mode == DISK_FULL ? ENOSPC : 0));
   assert(last.recv_error == (mode == RESET ? ECONNRESET : 0));
   assert(last.parallel == (size >= BLOCK && mode != NO_THREAD));
@@ -159,5 +192,7 @@ main(void) {
   exercise(RESET, TOTAL);
   exercise(DISK_FULL, BLOCK);
   exercise(NO_THREAD, TOTAL);
+  exercise(RX_FAIL, TOTAL);
+  exercise(RX_READY, TOTAL);
   return 0;
 }

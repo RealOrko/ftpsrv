@@ -6307,6 +6307,7 @@ ftp_cmd_FEAT(ftp_env_t *env, const char *arg) {
                            " SITE STOP\r\n"
 #ifdef FTP_PIPELINED_STOR
                            " SITE STORSTAT\r\n"
+                           " SITE STORSTAT RX\r\n"
 #endif
                            " SITE AUTHID\r\n"
                            " UTF8\r\n"
@@ -6478,12 +6479,38 @@ ftp_cmd_MLST(ftp_env_t *env, const char *arg) {
 }
 
 #ifdef FTP_PIPELINED_STOR
+static int
+ftp_report_rx(ftp_env_t *env) {
+  struct rx_report report;
+  if(!upload_sample_rx(&report)) {
+    return ftp_active_printf(env, "450 Need one upload and an idle observer\r\n");
+  }
+  if(ftp_active_printf(env, "211-RXQ2 id=%" PRIu64 " samples=%zu rx_error=%d\r\n",
+                       report.id, report.count, report.error)) {
+    return -1;
+  }
+  for(size_t i = 0; i < report.count; ++i) {
+    const struct rx_sample *s = &report.samples[i];
+    if(ftp_active_printf(env, " wall_us=%" PRIu64 " received=%" PRIu64
+                         " recv_calls=%" PRIu64 " age_us=%" PRIu64
+                         " query_us=%" PRIu64 " unread=%d\r\n",
+                         s->wall_us, s->received, s->calls, s->age_us,
+                         s->query_us, s->unread)) {
+      return -1;
+    }
+  }
+  return ftp_active_printf(env, "211 End\r\n");
+}
+
 /* Poll from a second control connection. Copy all counters before sending
  * the first reply byte so a slow observer cannot block an upload. */
 int
 ftp_cmd_STORSTAT(ftp_env_t *env, const char *arg) {
+  if(!strcasecmp(arg, "RX")) {
+    return ftp_report_rx(env);
+  }
   if(*arg) {
-    return ftp_active_printf(env, "501 Usage: SITE STORSTAT\r\n");
+    return ftp_active_printf(env, "501 Usage: SITE STORSTAT [RX]\r\n");
   }
   enum { MAX_REPORTS = 8 };
   struct upload_stats snapshots[MAX_REPORTS];
@@ -6508,13 +6535,15 @@ ftp_cmd_STORSTAT(ftp_env_t *env, const char *arg) {
         " full_us=%" PRIu64 " empty_us=%" PRIu64
         " max_recv_us=%" PRIu64 " max_write_us=%" PRIu64
         " max_full_us=%" PRIu64 " max_empty_us=%" PRIu64
-        " recv_error=%d write_error=%d\r\n",
+        " recv_error=%d write_error=%d recv_calls=%" PRIu64
+        " recv_lock_us=%" PRIu64 " max_recv_lock_us=%" PRIu64 "\r\n",
         s->id, count ? "active" : "last", s->offset, s->wall_us,
         s->received, s->written, (uint64_t)(s->received * scale),
         (uint64_t)(s->written * scale), s->parallel, s->depth, s->peak, s->rcvbuf,
         s->recv.total_us, s->write.total_us, s->full.total_us, s->empty.total_us,
         s->recv.longest_us, s->write.longest_us,
-        s->full.longest_us, s->empty.longest_us, s->recv_error, s->write_error)) {
+        s->full.longest_us, s->empty.longest_us, s->recv_error, s->write_error,
+        s->recv_calls, s->recv_lock.total_us, s->recv_lock.longest_us)) {
       return -1;
     }
   }
@@ -6551,6 +6580,7 @@ ftp_cmd_HELP(ftp_env_t *env, const char *arg) {
                            " PASV PORT EPSV EPRT SYST NOOP QUIT\r\n"
 #ifdef FTP_PIPELINED_STOR
                            " SITE STORSTAT\r\n"
+                           " SITE STORSTAT RX\r\n"
 #endif
                            " SITE CHMOD UMASK SYMLINK RMDIR CPFR CPTO COPY MOVE LOWER UPPER STOP AUTHID\r\n"
                            "214 End\r\n");

@@ -2,10 +2,13 @@
 #include <errno.h>
 #include <inttypes.h>
 #include <pthread.h>
+#include <stdatomic.h>
 #include <stdbool.h>
 #include <stdint.h>
+#include <sys/ioctl.h>
 #include <sys/socket.h>
 #include <time.h>
+#include <unistd.h>
 
 #include "io.h"
 #include "log.h"
@@ -30,6 +33,8 @@ struct upload {
   int write_error;
   off_t end;
   struct upload_stats stats;
+  _Atomic uint64_t recv_started, recv_returned;
+  int sample_error;
   uint64_t started;
   struct upload *next;
 };
@@ -40,6 +45,7 @@ static pthread_mutex_t stats_lock = PTHREAD_MUTEX_INITIALIZER;
 static struct upload *active;
 static struct upload_stats last;
 static uint64_t next_id;
+static bool sampling;
 
 static uint64_t
 now_us(void) {
@@ -98,7 +104,9 @@ static void
 copy_stats(struct upload_stats *out, const struct upload *u, uint64_t now) {
   *out = u->stats;
   out->wall_us = u->started && now > u->started ? now - u->started : 0;
-  timer_end(&out->recv, now);
+  out->recv.since_us = atomic_load(&u->recv_started);
+  uint64_t returned = atomic_load(&u->recv_returned);
+  timer_end(&out->recv, returned && returned < now ? returned : now);
   timer_end(&out->write, now);
   timer_end(&out->full, now);
   timer_end(&out->empty, now);
@@ -120,6 +128,89 @@ upload_snapshot(struct upload_stats *out, size_t capacity) {
   }
   pthread_mutex_unlock(&stats_lock);
   return count;
+}
+
+/* One observer, no new worker. Pin the descriptor under stats_lock so it
+ * cannot be recycled for an unrelated connection. Never keep a pointer to
+ * the upload across unlock, or hold either lock during a query or sleep. */
+int
+upload_sample_rx(struct rx_report *report) {
+  *report = (struct rx_report){0};
+  pthread_mutex_lock(&stats_lock);
+  if(sampling || !active || active->next) {
+    pthread_mutex_unlock(&stats_lock);
+    return 0;
+  }
+  report->id = active->stats.id;
+  if(active->sample_error) {
+    report->error = active->sample_error;
+    pthread_mutex_unlock(&stats_lock);
+    return 1;
+  }
+  int fd = dup(active->sock);
+  if(fd < 0) {
+    report->error = active->sample_error = errno;
+    pthread_mutex_unlock(&stats_lock);
+    return 1;
+  }
+  sampling = true;
+  pthread_mutex_unlock(&stats_lock);
+
+  const struct timespec delay = {.tv_nsec = 20000000};
+  while(report->count < RX_SAMPLES) {
+    if(report->count && nanosleep(&delay, NULL)) {
+      report->error = errno;
+      break;
+    }
+    struct rx_sample *s = &report->samples[report->count];
+    pthread_mutex_lock(&stats_lock);
+    if(!active || active->stats.id != report->id) {
+      pthread_mutex_unlock(&stats_lock);
+      break;
+    }
+    s->received = active->stats.received;
+    s->calls = active->stats.recv_calls;
+    uint64_t start = atomic_load(&active->recv_started);
+    uint64_t origin = active->started;
+    pthread_mutex_unlock(&stats_lock);
+
+    uint64_t before = now_us();
+    int unread = -1;
+    if(ioctl(fd, FIONREAD, &unread) < 0) {
+      report->error = errno;
+      break;
+    }
+    uint64_t after = now_us();
+    if(unread < 0 || !origin || before < origin || after < before) {
+      report->error = EIO;
+      break;
+    }
+    s->wall_us = before - origin;
+    s->query_us = after - before;
+    s->unread = unread;
+    pthread_mutex_lock(&stats_lock);
+    if(!active || active->stats.id != report->id) {
+      pthread_mutex_unlock(&stats_lock);
+      break;
+    }
+    /* Only attribute bytes to a wait if the same recv was outstanding
+     * across the entire query. A completed call waiting on stats_lock
+     * has already published recv_returned. */
+    if(start && before > start && active->stats.recv_calls == s->calls &&
+       !atomic_load(&active->recv_returned)) {
+      s->age_us = before - start;
+    }
+    pthread_mutex_unlock(&stats_lock);
+    report->count++;
+  }
+  close(fd);
+  pthread_mutex_lock(&stats_lock);
+  if(report->error && active && active->stats.id == report->id) {
+    active->sample_error = report->error;
+  }
+  sampling = false;
+  pthread_mutex_unlock(&stats_lock);
+  return 1;
 }
 
 static void
@@ -146,11 +237,22 @@ receive_block(struct upload *u, size_t slot, int *error) {
   char *dst = u->buf + slot * u->block;
   size_t used = 0;
   while(used < u->block) {
-    timer_begin(&u->stats.recv);
+    uint64_t start = now_us();
+    atomic_store(&u->recv_started, start);
     ssize_t n = recv(u->sock, dst + used, u->block - used, 0);
     int err = n < 0 ? errno : 0;
+    uint64_t returned = now_us();
+    atomic_store(&u->recv_returned, returned);
+    uint64_t lock_start = now_us();
     pthread_mutex_lock(&stats_lock);
-    timer_end(&u->stats.recv, now_us());
+    uint64_t locked = now_us();
+    u->stats.recv_lock.since_us = lock_start;
+    timer_end(&u->stats.recv_lock, locked);
+    u->stats.recv.since_us = start;
+    timer_end(&u->stats.recv, returned);
+    u->stats.recv_calls++;
+    atomic_store(&u->recv_started, 0);
+    atomic_store(&u->recv_returned, 0);
     if(n > 0) {
       u->stats.received += (size_t)n;
     }

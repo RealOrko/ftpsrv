@@ -13,6 +13,8 @@ struct upload_timer {
 struct upload_stats {
   uint64_t id, offset, wall_us, received, written;
   struct upload_timer recv, write, full, empty;
+  struct upload_timer recv_lock;
+  uint64_t recv_calls;
   unsigned depth, peak, parallel;
   int rcvbuf, recv_error, write_error;
 };
@@ -20,6 +22,23 @@ struct upload_stats {
 /* Copies up to capacity active uploads, newest first. Returns the total
  * active count. When idle, out[0] holds the last data loop (id 0 if none). */
 size_t upload_snapshot(struct upload_stats *out, size_t capacity);
+
+/* Fixed-size, opt-in observation from a separate control connection. */
+enum { RX_SAMPLES = 50 };
+struct rx_sample {
+  uint64_t wall_us, received, calls, age_us, query_us;
+  int unread;
+};
+
+struct rx_report {
+  uint64_t id;
+  int error;
+  size_t count;
+  struct rx_sample samples[RX_SAMPLES];
+};
+
+/* False if there is no unique active upload or another observer is busy. */
+int upload_sample_rx(struct rx_report *report);
 
 enum upload_result {
   UPLOAD_OK,

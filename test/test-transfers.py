@@ -120,10 +120,14 @@ class Transfers(unittest.TestCase):
         features = self.ftp.sendcmd("FEAT").splitlines()
         if os.environ.get("STOR_PIPELINE") == "0":
             self.assertNotIn(" SITE STORSTAT", features)
+            self.assertNotIn(" SITE STORSTAT RX", features)
             with self.assertRaisesRegex(ftplib.error_perm, "^502"):
                 self.ftp.sendcmd("SITE STORSTAT")
             return
         self.assertIn(" SITE STORSTAT", features)
+        self.assertIn(" SITE STORSTAT RX", features)
+        with self.assertRaisesRegex(ftplib.error_temp, "^450"):
+            self.ftp.sendcmd("SITE STORSTAT RX")
         with self.assertRaisesRegex(ftplib.error_perm, "^501"):
             self.ftp.sendcmd("SITE STORSTAT unexpected")
 
@@ -171,11 +175,28 @@ class Transfers(unittest.TestCase):
                     self.assertGreater(int(paused[key]), int(live[key]))
                 self.assertEqual(paused["write_us"], live["write_us"])
                 self.assertEqual(paused["full_us"], "0")
+                reply = monitor.sendcmd("SITE STORSTAT RX")
+                rows = reply.splitlines()
+                self.assertEqual(rows[0], f"211-RXQ2 id={first['id']} samples=50 rx_error=0")
+                self.assertEqual(rows[-1], "211 End")
+                self.assertNotIn("private.bin", reply)
+                self.assertEqual(len(rows), 52)
+                samples = [dict(item.split("=") for item in row.split())
+                           for row in rows[1:-1]]
+                for sample in samples:
+                    self.assertEqual(sample["unread"], "0")
+                    self.assertEqual(int(sample["received"]), len(payload))
+                    self.assertEqual(sample["recv_calls"], paused["recv_calls"])
+                    self.assertGreaterEqual(int(sample["query_us"]), 0)
+                self.assertGreater(int(samples[-1]["age_us"]), 900000)
+                self.assertGreater(int(samples[-1]["wall_us"]), int(samples[0]["wall_us"]))
                 other.cwd(str(self.root))
                 other.voidcmd("TYPE I")
                 with other.transfercmd("STOR second.bin") as second:
                     second.sendall(b"side")
                     self.assertNotEqual(observe(2, 4)["id"], first["id"])
+                    with self.assertRaisesRegex(ftplib.error_temp, "^450"):
+                        monitor.sendcmd("SITE STORSTAT RX")
                 other.voidresp()
                 self.assertEqual(observe(1, len(payload))["id"], first["id"])
             self.ftp.voidresp()
@@ -183,7 +204,13 @@ class Transfers(unittest.TestCase):
             self.assertEqual(final["state"], "last")
             self.assertEqual(final["id"], first["id"])
             self.assertEqual(int(final["written"]), len(payload))
+            self.assertGreater(int(final["recv_calls"]), int(paused["recv_calls"]))
+            self.assertGreaterEqual(int(final["recv_lock_us"]), int(final["max_recv_lock_us"]))
+            self.assertLessEqual(int(final["recv_us"]) + int(final["recv_lock_us"]),
+                                 int(final["wall_us"]))
             self.assertEqual(final, observe(0, len(payload)))
+            with self.assertRaisesRegex(ftplib.error_temp, "^450"):
+                monitor.sendcmd("SITE STORSTAT RX")
         self.assertEqual(target.read_bytes(), prefix + payload)
 
     def test_append_creates_and_preserves_contents(self):
