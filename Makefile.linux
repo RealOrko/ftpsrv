@@ -23,6 +23,10 @@ CFLAGS += -O2
 SOURCE := srv.c cmd.c notify.c io.c self.c sha256.c
 SOURCE += main-linux.c cmd-linux.c self-linux.c
 SOURCE += io-linux.c
+ifneq ($(STOR_PIPELINE),0)
+CFLAGS += -DFTP_PIPELINED_STOR
+SOURCE += upload.c
+endif
 HEADERS := $(wildcard *.h)
 
 .PHONY: all clean test check
@@ -45,7 +49,7 @@ $(ELF): $(SOURCE) $(HEADERS) Makefile.linux
 check: $(ELF) .build/test-control .build/test-sockets
 	./.build/test-control
 	./.build/test-sockets
-	python3 test/test-transfers.py ./$(ELF)
+	STOR_PIPELINE=$(STOR_PIPELINE) python3 test/test-transfers.py ./$(ELF)
 
 clean:
 	rm -f $(ELF)

@@ -103,6 +103,9 @@ int ftp_cmd_MDTM(ftp_env_t *env, const char* arg);
 int ftp_cmd_AVBL(ftp_env_t *env, const char* arg);
 int ftp_cmd_MLST(ftp_env_t *env, const char* arg);
 int ftp_cmd_STAT(ftp_env_t *env, const char* arg);
+#ifdef FTP_PIPELINED_STOR
+int ftp_cmd_STORSTAT(ftp_env_t *env, const char* arg);
+#endif
 int ftp_cmd_HELP(ftp_env_t *env, const char* arg);
 int ftp_cmd_MODE(ftp_env_t *env, const char* arg);
 int ftp_cmd_STRU(ftp_env_t *env, const char* arg);

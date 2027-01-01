@@ -246,25 +246,43 @@ io_ncopy_buf(int fd_in, int fd_out, size_t size, void* buf, size_t bufsize) {
 }
 
 /**
- * Request a buffer size, then verify the size accepted by the OS. A tuning
- * request may exceed the platform limit; retain a usable default in that case.
+ * Verify every request. On a size rejection, data receivers can still gain
+ * space between the default and the host limit. Never ask for a retry at or
+ * below the buffer we already have. A usable default is still sufficient.
  **/
 static int
-io_set_socket_buffer(int fd, int option, const char *name, int requested) {
+io_set_socket_buffer(int fd, int option, const char *name, int requested,
+                     int retry_smaller) {
   int actual = 0;
-  socklen_t len = sizeof(actual);
+  int candidate = requested;
+  int first_error = 0;
 
-  if(setsockopt(fd, SOL_SOCKET, option, &requested, sizeof(requested)) < 0) {
-    int err = errno;
-    FTP_LOG_PRINTF("socket %d: setsockopt(%s, %d): %s; checking current buffer\n",
-                   fd, name, requested, strerror(err));
+  for(;;) {
+    int rc = setsockopt(fd, SOL_SOCKET, option, &candidate, sizeof(candidate));
+    int err = rc < 0 ? errno : 0;
+    socklen_t len = sizeof(actual);
+    if(getsockopt(fd, SOL_SOCKET, option, &actual, &len) < 0) {
+      return -1;
+    }
+    if(len != sizeof(actual) || actual <= 0) {
+      errno = EIO;
+      return -1;
+    }
+    if(!err) {
+      break;
+    }
+    if(!first_error) {
+      first_error = err;
+    }
+    if(!retry_smaller || (err != ENOBUFS && err != EINVAL) ||
+       candidate / 2 <= actual) {
+      break;
+    }
+    candidate /= 2;
   }
-  if(getsockopt(fd, SOL_SOCKET, option, &actual, &len) < 0) {
-    return -1;
-  }
-  if(len != sizeof(actual) || actual <= 0) {
-    errno = EIO;
-    return -1;
+  if(first_error) {
+    FTP_LOG_PRINTF("socket %d: %s request=%d rejected (%s) last_request=%d actual=%d\n",
+                   fd, name, requested, strerror(first_error), candidate, actual);
   }
 
 #ifdef FTP_DEBUG_SOCKET_BUFFERS
@@ -278,9 +296,13 @@ io_set_socket_buffer(int fd, int option, const char *name, int requested) {
 int
 io_set_socket_buffers(int fd, int is_data) {
   int buf = is_data ? IO_SOCK_DATA_BUFSIZE : IO_SOCK_CTRL_BUFSIZE;
+  int retry_receive = 0;
+#ifdef FTP_PIPELINED_STOR
+  retry_receive = is_data;
+#endif
 
-  if(io_set_socket_buffer(fd, SO_SNDBUF, "SO_SNDBUF", buf) < 0 ||
-     io_set_socket_buffer(fd, SO_RCVBUF, "SO_RCVBUF", buf) < 0) {
+  if(io_set_socket_buffer(fd, SO_SNDBUF, "SO_SNDBUF", buf, 0) < 0 ||
+     io_set_socket_buffer(fd, SO_RCVBUF, "SO_RCVBUF", buf, retry_receive) < 0) {
     return -1;
   }
   return 0;

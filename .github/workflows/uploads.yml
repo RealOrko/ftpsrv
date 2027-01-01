@@ -1,0 +1,28 @@
+name: FTP uploads
+on: [push, pull_request]
+permissions:
+  contents: read
+jobs:
+  linux:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 8
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Exercise the upload queue and error paths
+        run: |
+          mkdir -p .build
+          cc -std=gnu11 -Wall -Wextra -Werror -g -O1 -pthread -I. \
+            -fsanitize=address,undefined -fno-sanitize-recover=all \
+            upload.c test/test-upload.c -Wl,--wrap=recv,--wrap=pthread_create \
+            -o .build/test-upload
+          .build/test-upload
+      - name: Run control, socket, and FTP transfer tests with the PS5 upload path
+        run: make -f Makefile.linux check
+      - name: Run the same tests with serial uploads and original buffer policy
+        run: |
+          make -B -f Makefile.linux STOR_PIPELINE=0 ELF=.build/serial.elf check
+      - name: Compare verified uploads on Linux loopback
+        run: |
+          python3 test/test-transfers.py --compare .build/serial.elf ./ftpsrv-posix.elf

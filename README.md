@@ -3,6 +3,14 @@ This is a simple FTP server that can be executed on a Playstation 4 or
 Playstation 5 that has been jailbroken and is running an ELF loader.
 The FTP server accepts connection on port 2121.
 
+## PS5 upload performance
+This fork overlaps binary uploads with ordered file writes on PS5. It
+reuses the transfer buffer and logs receive time, file write time and time
+spent waiting for a free buffer slot. Send `SITE STORSTAT` from a second
+FTP connection for live measurements, including stalls still in progress.
+See [binary uploads](UPLOADS.md) for the counters, test coverage and how
+to build the serial comparison version.
+
 ## Features
 Client software that has been tested include gFTP, Filezilla, curl, and Thunar.
 The payload supports a couple of custom SITE commands specifically for the
@@ -84,8 +92,9 @@ Run local regression checks (requires Python 3) with
 port and use temporary directories for all file transfers.
 
 Socket buffers are requested before connection establishment and verified with
-`getsockopt`. If the OS rejects a buffer size request, the server logs the error
-and uses the current buffer if it is valid. Define `FTP_DEBUG_SOCKET_BUFFERS`
+`getsockopt`. If the OS rejects an oversized data receive buffer, the pipelined
+build halves the request while it exceeds the current size. The server logs
+rejections and can keep a usable default. Define `FTP_DEBUG_SOCKET_BUFFERS`
 when compiling to log requested and actual buffer sizes; actual values are
 reported as returned by the OS (Linux includes accounting overhead).
 

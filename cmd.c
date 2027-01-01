@@ -48,6 +48,9 @@ along with this program; see the file COPYING. If not, see
 #include "log.h"
 #include "notify.h"
 #include "self.h"
+#ifdef FTP_PIPELINED_STOR
+#include "upload.h"
+#endif
 
 #ifdef ECANCELED
 #define FTP_BG_OP_CANCELLED_ERR ECANCELED
@@ -6142,6 +6145,18 @@ ftp_store(ftp_env_t *env, const char *arg, int append) {
       close(fd);
       goto out;
     }
+#ifdef FTP_PIPELINED_STOR
+  } else if(!append) {
+    enum upload_result result = upload_store(env->data_fd, fd, env->xfer_buf,
+                                             env->xfer_buf_size, &off);
+    if(result != UPLOAD_OK) {
+      err = result == UPLOAD_WRITE_ERROR ? ftp_perror(env) :
+                                           ftp_data_xfer_error_reply(env);
+      ftp_data_close(env);
+      close(fd);
+      goto out;
+    }
+#endif
   } else {
     while((len = ftp_data_read(env, env->xfer_buf, env->xfer_buf_size)) > 0) {
       if(io_nwrite(fd, env->xfer_buf, (size_t)len)) {
@@ -6290,6 +6305,11 @@ ftp_cmd_FEAT(ftp_env_t *env, const char *arg) {
                            " SITE LOWER\r\n"
                            " SITE UPPER\r\n"
                            " SITE STOP\r\n"
+#ifdef FTP_PIPELINED_STOR
+                           " SITE STORSTAT\r\n"
+                           " SITE STORSTAT RX\r\n"
+                           " SITE STORSTAT NET\r\n"
+#endif
                            " SITE AUTHID\r\n"
                            " UTF8\r\n"
                            " REST STREAM\r\n"
@@ -6459,6 +6479,114 @@ ftp_cmd_MLST(ftp_env_t *env, const char *arg) {
   return ftp_active_printf(env, "250 End\r\n");
 }
 
+#ifdef FTP_PIPELINED_STOR
+static int
+ftp_report_rx(ftp_env_t *env, struct net_sample *net) {
+  struct rx_report report;
+  int ok = net ? upload_sample_net(&report, net, env->active_fd) : upload_sample_rx(&report);
+  if(!ok) {
+    return ftp_active_printf(env, "450 Need one upload and an idle observer\r\n");
+  }
+  if(ftp_active_printf(env, "%s id=%" PRIu64 " samples=%zu rx_error=%d\r\n",
+                       net ? "211-RXNET3" : "211-RXQ2", report.id, report.count, report.error)) {
+    return -1;
+  }
+  for(size_t i = 0; i < report.count; ++i) {
+    const struct rx_sample *s = &report.samples[i];
+    char extra[640] = {0};
+    if(net) {
+      const struct net_sample *n = &net[i];
+      int len = snprintf(extra, sizeof(extra),
+                         " net_us=%" PRIu64 " tcp_error=%d tcp_len=%u if_error=%d"
+                         " next_bytes=%" PRId64 " ooo=%" PRId64 " space=%" PRId64,
+                         n->net_us, n->tcp_error, n->tcp_len, n->if_error,
+                         n->next_bytes, n->ooo, n->space);
+      if(len < 0 || (size_t)len >= sizeof(extra)) {
+        return -1;
+      }
+      size_t left = sizeof(extra) - len;
+      int added = snprintf(extra + len, left,
+                           " link_len=%u if_valid=%d"
+                           " rx_bytes=%" PRId64 " tx_bytes=%" PRId64
+                           " rx_packets=%" PRId64 " tx_packets=%" PRId64
+                           " rx_errors=%" PRId64 " rx_drops=%" PRId64,
+                           n->link_len, n->if_valid,
+                           n->rx_bytes, n->tx_bytes, n->rx_packets, n->tx_packets,
+                           n->if_valid ? n->rx_errors : (int64_t)-1,
+                           n->if_valid ? n->rx_drops : (int64_t)-1);
+      if(added < 0 || (size_t)added >= left) {
+        return -1;
+      }
+    }
+    if(ftp_active_printf(env, " wall_us=%" PRIu64 " received=%" PRIu64
+                         " recv_calls=%" PRIu64 " age_us=%" PRIu64
+                         " query_us=%" PRIu64 " unread=%d%s\r\n",
+                         s->wall_us, s->received, s->calls, s->age_us,
+                         s->query_us, s->unread, extra)) {
+      return -1;
+    }
+  }
+  return ftp_active_printf(env, "211 End\r\n");
+}
+
+/* Poll from a second control connection. Copy all counters before sending
+ * the first reply byte so a slow observer cannot block an upload. */
+int
+ftp_cmd_STORSTAT(ftp_env_t *env, const char *arg) {
+  if(!strcasecmp(arg, "RX")) {
+    return ftp_report_rx(env, NULL);
+  }
+  if(!strcasecmp(arg, "NET")) {
+    struct net_sample *net = calloc(RX_SAMPLES, sizeof(*net));
+    if(!net) {
+      return ftp_active_printf(env, "451 Network observation unavailable\r\n");
+    }
+    int rc = ftp_report_rx(env, net);
+    free(net);
+    return rc;
+  }
+  if(*arg) {
+    return ftp_active_printf(env, "501 Usage: SITE STORSTAT [RX|NET]\r\n");
+  }
+  enum { MAX_REPORTS = 8 };
+  struct upload_stats snapshots[MAX_REPORTS];
+  size_t count = upload_snapshot(snapshots, MAX_REPORTS);
+  size_t shown = count > MAX_REPORTS ? MAX_REPORTS : count;
+  if(!count && snapshots[0].id) {
+    shown = 1;
+  }
+  if(ftp_active_printf(env, "211-STORSTAT v1 active=%zu shown=%zu\r\n",
+                       count, shown)) {
+    return -1;
+  }
+  for(size_t i = 0; i < shown; i++) {
+    const struct upload_stats *s = &snapshots[i];
+    double scale = s->wall_us ? 1000000.0 / s->wall_us : 0.0;
+    if(ftp_active_printf(env,
+        " id=%" PRIu64 " state=%s offset=%" PRIu64 " wall_us=%" PRIu64
+        " received=%" PRIu64 " written=%" PRIu64
+        " recv_Bps=%" PRIu64 " write_Bps=%" PRIu64
+        " parallel=%u depth=%u peak=%u rcvbuf=%d\r\n"
+        " recv_us=%" PRIu64 " write_us=%" PRIu64
+        " full_us=%" PRIu64 " empty_us=%" PRIu64
+        " max_recv_us=%" PRIu64 " max_write_us=%" PRIu64
+        " max_full_us=%" PRIu64 " max_empty_us=%" PRIu64
+        " recv_error=%d write_error=%d recv_calls=%" PRIu64
+        " recv_lock_us=%" PRIu64 " max_recv_lock_us=%" PRIu64 "\r\n",
+        s->id, count ? "active" : "last", s->offset, s->wall_us,
+        s->received, s->written, (uint64_t)(s->received * scale),
+        (uint64_t)(s->written * scale), s->parallel, s->depth, s->peak, s->rcvbuf,
+        s->recv.total_us, s->write.total_us, s->full.total_us, s->empty.total_us,
+        s->recv.longest_us, s->write.longest_us,
+        s->full.longest_us, s->empty.longest_us, s->recv_error, s->write_error,
+        s->recv_calls, s->recv_lock.total_us, s->recv_lock.longest_us)) {
+      return -1;
+    }
+  }
+  return ftp_active_printf(env, "211 End\r\n");
+}
+#endif
+
 /**
  * Status info.
  **/
@@ -6486,6 +6614,11 @@ ftp_cmd_HELP(ftp_env_t *env, const char *arg) {
                            " LIST NLST MLSD MLST RETR STOR APPE\r\n"
                            " DELE RMD RMDA MKD RNFR RNTO REST LOWER UPPER STOP XQUOTA\r\n"
                            " PASV PORT EPSV EPRT SYST NOOP QUIT\r\n"
+#ifdef FTP_PIPELINED_STOR
+                           " SITE STORSTAT\r\n"
+                           " SITE STORSTAT RX\r\n"
+                           " SITE STORSTAT NET\r\n"
+#endif
                            " SITE CHMOD UMASK SYMLINK RMDIR CPFR CPTO COPY MOVE LOWER UPPER STOP AUTHID\r\n"
                            "214 End\r\n");
 }

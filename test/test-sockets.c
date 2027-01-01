@@ -24,6 +24,10 @@ static struct {
 } settings[64];
 static int fail_set, fail_get, zero_get, clobber_close_errno;
 static int connect_calls, listen_calls;
+/* Model a host that rejects oversized receive buffers instead of clamping. */
+static struct {
+  int limit, actual, calls, last;
+} receive;
 
 static void
 reset_fd(int fd) {
@@ -47,6 +51,17 @@ __wrap_accept(int fd, struct sockaddr *addr, socklen_t *len) {
 
 int
 __wrap_setsockopt(int fd, int level, int option, const void *value, socklen_t len) {
+  if(receive.limit && level == SOL_SOCKET && option == SO_RCVBUF) {
+    assert(len == sizeof(int));
+    receive.last = *(const int *)value;
+    receive.calls++;
+    if(receive.last > receive.limit) {
+      errno = ENOBUFS;
+      return -1;
+    }
+    receive.actual = receive.last;
+    return 0;
+  }
   if(level == SOL_SOCKET && option == fail_set) {
     errno = ENOBUFS;
     return -1;
@@ -63,6 +78,11 @@ __wrap_setsockopt(int fd, int level, int option, const void *value, socklen_t le
 
 int
 __wrap_getsockopt(int fd, int level, int option, void *value, socklen_t *len) {
+  if(receive.limit && level == SOL_SOCKET && option == SO_RCVBUF) {
+    assert(*len == sizeof(int));
+    *(int *)value = receive.actual;
+    return 0;
+  }
   if(level == SOL_SOCKET && option == fail_get) {
     errno = EIO;
     return -1;
@@ -132,8 +152,38 @@ check_reply(int fd, const char *prefix) {
   assert(errno == EAGAIN || errno == EWOULDBLOCK);
 }
 
+static void
+check_receive_fallback(void) {
+  int fd = socket(AF_INET, SOCK_STREAM, 0);
+  assert(fd >= 0);
+  int requested = IO_SOCK_DATA_BUFSIZE;
+  receive.limit = requested / 4;
+  receive.actual = requested / 16;
+  assert(io_set_socket_buffers(fd, 1) == 0);
+#ifdef FTP_PIPELINED_STOR
+  assert(receive.calls == 3 && receive.actual == receive.limit);
+#else
+  assert(receive.calls == 1 && receive.actual == requested / 16);
+#endif
+
+  /* Do not reduce an inherited size between two candidate settings. */
+  receive.actual = receive.limit = 3 * (requested / 8);
+  receive.calls = 0;
+  assert(io_set_socket_buffers(fd, 1) == 0);
+  assert(receive.actual == 3 * (requested / 8));
+  assert(receive.last > receive.actual);
+
+  receive.limit = receive.actual = IO_SOCK_CTRL_BUFSIZE / 4;
+  receive.calls = 0;
+  assert(io_set_socket_buffers(fd, 0) == 0);
+  assert(receive.calls == 1 && receive.actual == IO_SOCK_CTRL_BUFSIZE / 4);
+  memset(&receive, 0, sizeof(receive));
+  close(fd);
+}
+
 int
 main(void) {
+  check_receive_fallback();
   const int buffer_options[] = {SO_SNDBUF, SO_RCVBUF};
   const int timeout_options[] = {SO_SNDTIMEO, SO_RCVTIMEO};
   struct sockaddr_in addr;

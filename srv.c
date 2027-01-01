@@ -100,6 +100,9 @@ static ftp_command_t commands[] = {
   {"MODE", ftp_cmd_MODE},
   {"OPTS", ftp_cmd_OPTS},
   {"STAT", ftp_cmd_STAT},
+#ifdef FTP_PIPELINED_STOR
+  {"STORSTAT", ftp_cmd_STORSTAT},
+#endif
   {"STRU", ftp_cmd_STRU},
 
   // custom commands
