@@ -6308,6 +6308,7 @@ ftp_cmd_FEAT(ftp_env_t *env, const char *arg) {
 #ifdef FTP_PIPELINED_STOR
                            " SITE STORSTAT\r\n"
                            " SITE STORSTAT RX\r\n"
+                           " SITE STORSTAT NET\r\n"
 #endif
                            " SITE AUTHID\r\n"
                            " UTF8\r\n"
@@ -6480,22 +6481,39 @@ ftp_cmd_MLST(ftp_env_t *env, const char *arg) {
 
 #ifdef FTP_PIPELINED_STOR
 static int
-ftp_report_rx(ftp_env_t *env) {
+ftp_report_rx(ftp_env_t *env, struct net_sample *net) {
   struct rx_report report;
-  if(!upload_sample_rx(&report)) {
+  int ok = net ? upload_sample_net(&report, net, env->active_fd) : upload_sample_rx(&report);
+  if(!ok) {
     return ftp_active_printf(env, "450 Need one upload and an idle observer\r\n");
   }
-  if(ftp_active_printf(env, "211-RXQ2 id=%" PRIu64 " samples=%zu rx_error=%d\r\n",
-                       report.id, report.count, report.error)) {
+  if(ftp_active_printf(env, "%s id=%" PRIu64 " samples=%zu rx_error=%d\r\n",
+                       net ? "211-RXNET1" : "211-RXQ2", report.id, report.count, report.error)) {
     return -1;
   }
   for(size_t i = 0; i < report.count; ++i) {
     const struct rx_sample *s = &report.samples[i];
+    char extra[512] = {0};
+    if(net) {
+      const struct net_sample *n = &net[i];
+      int len = snprintf(extra, sizeof(extra),
+                         " net_us=%" PRIu64 " tcp_error=%d tcp_len=%u if_error=%d"
+                         " next_bytes=%" PRId64 " ooo=%" PRId64 " space=%" PRId64
+                         " rx_bytes=%" PRId64 " tx_bytes=%" PRId64
+                         " rx_packets=%" PRId64 " tx_packets=%" PRId64
+                         " rx_errors=%" PRId64 " rx_drops=%" PRId64,
+                         n->net_us, n->tcp_error, n->tcp_len, n->if_error,
+                         n->next_bytes, n->ooo, n->space, n->rx_bytes, n->tx_bytes,
+                         n->rx_packets, n->tx_packets, n->rx_errors, n->rx_drops);
+      if(len < 0 || (size_t)len >= sizeof(extra)) {
+        return -1;
+      }
+    }
     if(ftp_active_printf(env, " wall_us=%" PRIu64 " received=%" PRIu64
                          " recv_calls=%" PRIu64 " age_us=%" PRIu64
-                         " query_us=%" PRIu64 " unread=%d\r\n",
+                         " query_us=%" PRIu64 " unread=%d%s\r\n",
                          s->wall_us, s->received, s->calls, s->age_us,
-                         s->query_us, s->unread)) {
+                         s->query_us, s->unread, extra)) {
       return -1;
     }
   }
@@ -6507,10 +6525,19 @@ ftp_report_rx(ftp_env_t *env) {
 int
 ftp_cmd_STORSTAT(ftp_env_t *env, const char *arg) {
   if(!strcasecmp(arg, "RX")) {
-    return ftp_report_rx(env);
+    return ftp_report_rx(env, NULL);
+  }
+  if(!strcasecmp(arg, "NET")) {
+    struct net_sample *net = calloc(RX_SAMPLES, sizeof(*net));
+    if(!net) {
+      return ftp_active_printf(env, "451 Network observation unavailable\r\n");
+    }
+    int rc = ftp_report_rx(env, net);
+    free(net);
+    return rc;
   }
   if(*arg) {
-    return ftp_active_printf(env, "501 Usage: SITE STORSTAT [RX]\r\n");
+    return ftp_active_printf(env, "501 Usage: SITE STORSTAT [RX|NET]\r\n");
   }
   enum { MAX_REPORTS = 8 };
   struct upload_stats snapshots[MAX_REPORTS];
@@ -6581,6 +6608,7 @@ ftp_cmd_HELP(ftp_env_t *env, const char *arg) {
 #ifdef FTP_PIPELINED_STOR
                            " SITE STORSTAT\r\n"
                            " SITE STORSTAT RX\r\n"
+                           " SITE STORSTAT NET\r\n"
 #endif
                            " SITE CHMOD UMASK SYMLINK RMDIR CPFR CPTO COPY MOVE LOWER UPPER STOP AUTHID\r\n"
                            "214 End\r\n");

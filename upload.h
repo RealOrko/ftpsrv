@@ -40,6 +40,19 @@ struct rx_report {
 /* False if there is no unique active upload or another observer is busy. */
 int upload_sample_rx(struct rx_report *report);
 
+/* Optional extension to an RX report. Sequence and interface counters
+ * start at the first observation. Never disclose absolute TCP sequences. */
+struct net_sample {
+  uint64_t net_us;
+  int tcp_error, if_error;
+  unsigned tcp_len;
+  int64_t next_bytes, ooo, space;
+  int64_t rx_bytes, tx_bytes, rx_packets, tx_packets, rx_errors, rx_drops;
+};
+
+int upload_sample_net(struct rx_report *report, struct net_sample *net,
+                      int observer_fd);
+
 enum upload_result {
   UPLOAD_OK,
   UPLOAD_RECV_ERROR,

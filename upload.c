@@ -5,8 +5,18 @@
 #include <stdatomic.h>
 #include <stdbool.h>
 #include <stdint.h>
+#include <string.h>
 #include <sys/ioctl.h>
 #include <sys/socket.h>
+#include <net/if.h>
+#include <ifaddrs.h>
+#include <netinet/in.h>
+#ifdef __linux__
+#include <linux/if_link.h>
+#include <linux/tcp.h>
+#else
+#include <netinet/tcp.h>
+#endif
 #include <time.h>
 #include <unistd.h>
 
@@ -18,6 +28,14 @@
  * owns the tail and the writer owns the head. A slot stays occupied through
  * the entire write. Neither blocking system call runs under the queue lock. */
 enum { SLOTS = 8 };
+
+struct net_state {
+  int tcp_error, if_error;
+  bool have_tcp, have_if;
+  unsigned tcp_len;
+  uint32_t next, ooo;
+  struct net_sample base;
+};
 
 struct upload {
   int sock;
@@ -35,6 +53,7 @@ struct upload {
   struct upload_stats stats;
   _Atomic uint64_t recv_started, recv_returned;
   int sample_error;
+  struct net_state net;
   uint64_t started;
   struct upload *next;
 };
@@ -130,11 +149,126 @@ upload_snapshot(struct upload_stats *out, size_t capacity) {
   return count;
 }
 
+/* These optional queries run on the observer, never on the STOR worker.
+ * Remember failures separately so one unsupported API costs one call. */
+static int
+sample_tcp(int fd, struct net_state *state, struct net_sample *n) {
+  struct tcp_info info = {0};
+  socklen_t len = sizeof(info);
+  if(getsockopt(fd, IPPROTO_TCP, TCP_INFO, &info, &len)) {
+    return errno;
+  }
+  state->tcp_len = len;
+  if(len < offsetof(struct tcp_info, tcpi_rcv_ooopack) + sizeof(info.tcpi_rcv_ooopack)
+     || len > sizeof(info)) {
+    return EPROTO;
+  }
+#ifdef __linux__
+  uint32_t next = (uint32_t)info.tcpi_bytes_received;
+#else
+  uint32_t next = info.tcpi_rcv_nxt;
+#endif
+  if(!state->have_tcp) {
+    state->next = next;
+    state->ooo = info.tcpi_rcv_ooopack;
+    state->have_tcp = true;
+  }
+  n->next_bytes = (uint32_t)(next - state->next);
+  n->ooo = (uint32_t)(info.tcpi_rcv_ooopack - state->ooo);
+  n->space = info.tcpi_rcv_space;
+  return 0;
+}
+
+static int
+sample_interface(int fd, struct net_state *state, struct net_sample *n) {
+  struct sockaddr_in local = {0};
+  socklen_t len = sizeof(local);
+  if(getsockname(fd, (struct sockaddr *)&local, &len)) {
+    return errno;
+  }
+  if(len != sizeof(local) || local.sin_family != AF_INET) {
+    return EAFNOSUPPORT;
+  }
+  struct ifaddrs *list = NULL;
+  if(getifaddrs(&list)) {
+    return errno;
+  }
+  /* Match the connected data socket's IPv4 address first. The counters
+   * are on a different, link-layer entry with the same interface name. */
+  const char *name = NULL;
+  for(struct ifaddrs *p = list; p; p = p->ifa_next) {
+    if(p->ifa_addr && p->ifa_addr->sa_family == AF_INET &&
+       ((struct sockaddr_in *)p->ifa_addr)->sin_addr.s_addr == local.sin_addr.s_addr) {
+      name = p->ifa_name;
+      break;
+    }
+  }
+  int error = ENODEV;
+  for(struct ifaddrs *p = list; name && p; p = p->ifa_next) {
+    if(!p->ifa_data || !p->ifa_addr || !p->ifa_name || strcmp(name, p->ifa_name)) {
+      continue;
+    }
+    struct net_sample cur = {0};
+#ifdef __linux__
+    if(p->ifa_addr->sa_family != AF_PACKET) {
+      continue;
+    }
+    const struct rtnl_link_stats *d = p->ifa_data;
+    cur.rx_bytes = d->rx_bytes;
+    cur.tx_bytes = d->tx_bytes;
+    cur.rx_packets = d->rx_packets;
+    cur.tx_packets = d->tx_packets;
+    cur.rx_errors = d->rx_errors;
+    cur.rx_drops = d->rx_dropped;
+#else
+    if(p->ifa_addr->sa_family != AF_LINK) {
+      continue;
+    }
+    const struct if_data *d = p->ifa_data;
+    if(d->ifi_datalen < offsetof(struct if_data, ifi_iqdrops) + sizeof(d->ifi_iqdrops)) {
+      error = EPROTO;
+      break;
+    }
+    cur.rx_bytes = d->ifi_ibytes;
+    cur.tx_bytes = d->ifi_obytes;
+    cur.rx_packets = d->ifi_ipackets;
+    cur.tx_packets = d->ifi_opackets;
+    cur.rx_errors = d->ifi_ierrors;
+    cur.rx_drops = d->ifi_iqdrops;
+#endif
+    if(!state->have_if) {
+      state->base = cur;
+      state->have_if = true;
+    }
+    n->rx_bytes = cur.rx_bytes - state->base.rx_bytes;
+    n->tx_bytes = cur.tx_bytes - state->base.tx_bytes;
+    n->rx_packets = cur.rx_packets - state->base.rx_packets;
+    n->tx_packets = cur.tx_packets - state->base.tx_packets;
+    n->rx_errors = cur.rx_errors - state->base.rx_errors;
+    n->rx_drops = cur.rx_drops - state->base.rx_drops;
+    error = 0;
+    break;
+  }
+  freeifaddrs(list);
+  return error;
+}
+
+static bool
+same_peer(int data, int observer) {
+  struct sockaddr_in a = {0}, b = {0};
+  socklen_t alen = sizeof(a), blen = sizeof(b);
+  return !getpeername(data, (struct sockaddr *)&a, &alen) &&
+         !getpeername(observer, (struct sockaddr *)&b, &blen) &&
+         alen == sizeof(a) && blen == sizeof(b) &&
+         a.sin_family == AF_INET && b.sin_family == AF_INET &&
+         a.sin_addr.s_addr == b.sin_addr.s_addr;
+}
+
 /* One observer, no new worker. Pin the descriptor under stats_lock so it
  * cannot be recycled for an unrelated connection. Never keep a pointer to
  * the upload across unlock, or hold either lock during a query or sleep. */
-int
-upload_sample_rx(struct rx_report *report) {
+static int
+sample_rx(struct rx_report *report, struct net_sample *net, int observer_fd) {
   *report = (struct rx_report){0};
   pthread_mutex_lock(&stats_lock);
   if(sampling || !active || active->next) {
@@ -153,9 +287,17 @@ upload_sample_rx(struct rx_report *report) {
     pthread_mutex_unlock(&stats_lock);
     return 1;
   }
+  struct net_state state = active->net;
   sampling = true;
   pthread_mutex_unlock(&stats_lock);
 
+  if(net && !same_peer(fd, observer_fd)) {
+    close(fd);
+    pthread_mutex_lock(&stats_lock);
+    sampling = false;
+    pthread_mutex_unlock(&stats_lock);
+    return 0;
+  }
   const struct timespec delay = {.tv_nsec = 20000000};
   while(report->count < RX_SAMPLES) {
     if(report->count && nanosleep(&delay, NULL)) {
@@ -188,6 +330,20 @@ upload_sample_rx(struct rx_report *report) {
     s->wall_us = before - origin;
     s->query_us = after - before;
     s->unread = unread;
+    if(net) {
+      struct net_sample *n = &net[report->count];
+      *n = (struct net_sample){0};
+      if(!state.tcp_error) {
+        state.tcp_error = sample_tcp(fd, &state, n);
+      }
+      if(!state.if_error) {
+        state.if_error = sample_interface(fd, &state, n);
+      }
+      n->tcp_error = state.tcp_error;
+      n->tcp_len = state.tcp_len;
+      n->if_error = state.if_error;
+      n->net_us = now_us() - after;
+    }
     pthread_mutex_lock(&stats_lock);
     if(!active || active->stats.id != report->id) {
       pthread_mutex_unlock(&stats_lock);
@@ -205,12 +361,25 @@ upload_sample_rx(struct rx_report *report) {
   }
   close(fd);
   pthread_mutex_lock(&stats_lock);
+  if(net && active && active->stats.id == report->id) {
+    active->net = state;
+  }
   if(report->error && active && active->stats.id == report->id) {
     active->sample_error = report->error;
   }
   sampling = false;
   pthread_mutex_unlock(&stats_lock);
   return 1;
+}
+
+int
+upload_sample_rx(struct rx_report *report) {
+  return sample_rx(report, NULL, -1);
+}
+
+int
+upload_sample_net(struct rx_report *report, struct net_sample *net, int observer_fd) {
+  return sample_rx(report, net, observer_fd);
 }
 
 static void

@@ -116,6 +116,51 @@ class Transfers(unittest.TestCase):
         self.assertEqual(target.read_bytes(), prefix + payload)
         self.assertEqual(self.download("large.bin", rest=len(prefix)), payload)
 
+    def test_network_observer(self):
+        command = "SITE STORSTAT NET"
+        features = self.ftp.sendcmd("FEAT").splitlines()
+        if os.environ.get("STOR_PIPELINE") == "0":
+            self.assertNotIn(" " + command, features)
+            return
+        self.assertIn(" " + command, features)
+        with self.assertRaisesRegex(ftplib.error_temp, "^450"):
+            self.ftp.sendcmd(command)
+
+        def read_report():
+            lines = monitor.sendcmd(command).splitlines()
+            self.assertRegex(lines[0], r"^211-RXNET1 id=\d+ samples=50 rx_error=0$")
+            self.assertEqual(lines[-1], "211 End")
+            self.assertEqual(len(lines), 52)
+            samples = [dict(field.split("=") for field in row.split())
+                       for row in lines[1:-1]]
+            for sample in samples:
+                self.assertEqual(sample["tcp_error"], "0")
+                self.assertEqual(sample["if_error"], "0")
+                self.assertGreater(int(sample["tcp_len"]), 0)
+                self.assertGreaterEqual(int(sample["net_us"]), 0)
+            return samples
+
+        payload = b"x" * 32768
+        self.ftp.voidcmd("TYPE I")
+        with self.connect() as monitor:
+            with self.ftp.transfercmd("STOR observe.bin") as data:
+                deadline = time.monotonic() + 3
+                while "active=1 " not in monitor.sendcmd("SITE STORSTAT").splitlines()[0]:
+                    self.assertLess(time.monotonic(), deadline)
+                    time.sleep(0.01)
+                first = read_report()
+                self.assertEqual(first[-1]["next_bytes"], "0")
+                data.sendall(payload)
+                last = read_report()[-1]
+                self.assertEqual(int(last["next_bytes"]), len(payload))
+                self.assertEqual(int(last["received"]), len(payload))
+                self.assertEqual(last["unread"], "0")
+                self.assertGreaterEqual(int(last["rx_bytes"]), len(payload))
+                self.assertGreater(int(last["rx_packets"]), 0)
+                self.assertGreater(int(last["tx_packets"]), 0)
+            self.ftp.voidresp()
+        self.assertEqual((self.root / "observe.bin").read_bytes(), payload)
+
     def test_live_storstat(self):
         features = self.ftp.sendcmd("FEAT").splitlines()
         if os.environ.get("STOR_PIPELINE") == "0":

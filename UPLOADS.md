@@ -73,6 +73,33 @@ physical SSD flush time or individual network hops. A small partial block
 may remain in the reader until it fills or the client closes its stream.
 Use the FTP completion reply and content verification to judge success.
 
+## Compare TCP progress with interface traffic
+
+Use `SITE STORSTAT NET` on a second control connection from the uploader's
+IPv4 address. The `211-RXNET1` reply contains the RX fields below, plus
+two independent sets of counters. Samples use the observer thread and
+duplicate socket. The observer does no I/O under the upload locks.
+
+* `tcp_error=0` means the TCP_INFO query returned enough bytes. Check
+  `tcp_len` and compare sustained `next_bytes` progress with the transfer
+  byte count before interpreting the fields. On PS5, `next_bytes` is the
+  change in the next expected TCP sequence, `ooo` counts out-of-order
+  arrivals and `space` is the SDK's advertised receive space. Linux uses
+  bytes received and its TCP receive space estimate. The two space fields
+  have different semantics. Sequence progress is modulo 2^32.
+* `if_error=0` indicates a link-layer statistics record for the interface
+  selected by the data socket's local IPv4 address. `rx_bytes`, `tx_bytes`,
+  `rx_packets`, `tx_packets`, `rx_errors` and `rx_drops` include traffic
+  from other sockets. Discard intervals that cross a counter reset or wrap.
+* Cumulative values start with the first successful NET sample for this
+  upload. The response omits IP addresses, interface names and absolute
+  TCP sequence numbers. A nonzero error disables just that source for
+  the upload. Ignore its numeric fields. A zero return code alone cannot
+  establish that a firmware counter is populated or updated promptly.
+* `net_us` measures the additional queries after FIONREAD. These are
+  sequential snapshots. Inspect sample spacing, and compare stable waits
+  with periods of sustained progress before drawing conclusions.
+
 ## Observe unread bytes during a receive
 
 While one binary upload runs, issue `SITE STORSTAT RX` from a separate
